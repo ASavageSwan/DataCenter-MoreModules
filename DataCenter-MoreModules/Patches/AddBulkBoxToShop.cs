@@ -16,32 +16,34 @@ public class AddBulkBoxToShop : BulkBoxBase
         GameObject parent = __instance.shopItemParent;
         if (parent == null || __instance.shopItems == null) return;
 
-        Transform targetContainer = FindChildByName(parent.transform, "HL Mods");
-        if (targetContainer == null) targetContainer = parent.transform;
+        // Place the bulk boxes into the "SFPs" category: new rows right after the row holding the
+        // vanilla SFP boxes (and after the "HL FasterQSFP n" rows of FasterQSFPModules, if present).
+        // Fall back to the "HL Mods" section when the SFP row cannot be found.
+        List<Transform> rows = EnsureSfpRows(__instance);
+        Transform fallbackContainer = null;
+        if (rows.Count == 0)
+        {
+            fallbackContainer = FindChildByName(parent.transform, "HL Mods") ?? parent.transform;
+            MelonLogger.Warning("[BulkBox] SFP shop row not found - using the Mods section.");
+        }
 
         int cardsAddedThisTime = 0;
 
-        foreach (var config in BoxConfigs)
+        for (int configIndex = 0; configIndex < BoxConfigs.Count; configIndex++)
         {
+            var config = BoxConfigs[configIndex];
             string uniqueCardName = $"ShopCard_Bulk_{config.OriginalID}_{config.Quantity}";
-                    
-            if (targetContainer.Find(uniqueCardName) != null) continue; 
 
-            ShopItem templateItem = null;
-            foreach (var item in __instance.shopItems)
-            {
-                if (item?.shopItemSO != null && 
-                    item.shopItemSO.itemType == PlayerManager.ObjectInHand.SFPBox && 
-                    item.shopItemSO.itemID == config.OriginalID)
-                {
-                    templateItem = item;
-                    break;
-                }
-            }
+            Transform targetContainer = rows.Count > 0
+                ? rows[Mathf.Min(configIndex / ItemsPerRow(rows[0]), rows.Count - 1)]
+                : fallbackContainer;
 
+            if (FindChildByName(parent.transform, uniqueCardName) != null) continue;
+
+            ShopItem templateItem = FindVanillaSfpBoxItem(__instance, config.OriginalID);
             if (templateItem == null) continue;
 
-            GameObject card = UnityEngine.Object.Instantiate(templateItem.gameObject, targetContainer);
+            GameObject card = UnityEngine.Object.Instantiate(templateItem.gameObject, targetContainer, false);
             card.name = uniqueCardName;
 
             var si = card.GetComponent<ShopItem>();
@@ -114,15 +116,104 @@ public class AddBulkBoxToShop : BulkBoxBase
         // Since game v1.1.9 the shop grows dynamically with the number of items; turning the
         // fitters off froze the content height, so the scrollbar ended before the last items.
         // Instead, let Unity's layout system recalculate the sizes (now and once more next frame).
-        RefreshShopLayout(parent, targetContainer);
-        MelonCoroutines.Start(RefreshShopLayoutNextFrame(parent, targetContainer));
+        var containers = rows.Count > 0 ? rows : new List<Transform> { fallbackContainer };
+        foreach (var c in containers) RefreshShopLayout(parent, c);
+        MelonCoroutines.Start(RefreshShopLayoutNextFrame(parent, containers));
     }
 
-    private static System.Collections.IEnumerator RefreshShopLayoutNextFrame(GameObject parent, Transform targetContainer)
+    private static System.Collections.IEnumerator RefreshShopLayoutNextFrame(GameObject parent, List<Transform> containers)
     {
         yield return null;
         if (parent == null) yield break;
-        RefreshShopLayout(parent, targetContainer);
+        foreach (var c in containers)
+            if (c != null) RefreshShopLayout(parent, c);
+    }
+
+    private const string RowNamePrefix = "HL MoreModules ";
+    private const string FasterQsfpRowPrefix = "HL FasterQSFP ";
+
+    private static ShopItem FindVanillaSfpBoxItem(ComputerShop shop, int itemId)
+    {
+        foreach (var item in shop.shopItems)
+        {
+            if (item?.shopItemSO != null &&
+                item.shopItemSO.itemType == PlayerManager.ObjectInHand.SFPBox &&
+                item.shopItemSO.itemID == itemId)
+                return item;
+        }
+        return null;
+    }
+
+    private static int ItemsPerRow(Transform row)
+    {
+        var grid = row != null ? row.GetComponent<GridLayoutGroup>() : null;
+        if (grid != null && grid.constraint == GridLayoutGroup.Constraint.FixedColumnCount && grid.constraintCount > 0)
+            return grid.constraintCount;
+        return 4;
+    }
+
+    /// <summary>
+    /// Returns the rows for the bulk boxes (created on first use), positioned right after the
+    /// vanilla SFP box row and any FasterQSFPModules rows. Empty list if the SFP row is not found.
+    /// </summary>
+    private static List<Transform> EnsureSfpRows(ComputerShop shop)
+    {
+        var rows = new List<Transform>();
+
+        Transform templateRow = null;
+        foreach (var config in BoxConfigs)
+        {
+            var item = FindVanillaSfpBoxItem(shop, config.OriginalID);
+            if (item != null && item.transform.parent != null)
+            {
+                templateRow = item.transform.parent;
+                break;
+            }
+        }
+        if (templateRow == null || templateRow.parent == null) return rows;
+
+        Transform root = templateRow.parent;
+        int rowCount = Mathf.CeilToInt(BoxConfigs.Count / (float)ItemsPerRow(templateRow));
+
+        // Anchor = template row, or the last FasterQSFP row that directly follows it.
+        Transform anchor = templateRow;
+        for (int i = templateRow.GetSiblingIndex() + 1; i < root.childCount; i++)
+        {
+            Transform sibling = root.GetChild(i);
+            if (!sibling.name.StartsWith(FasterQsfpRowPrefix)) break;
+            anchor = sibling;
+        }
+
+        for (int i = 0; i < rowCount; i++)
+        {
+            string rowName = RowNamePrefix + (i + 1);
+            Transform row = root.Find(rowName);
+            if (row == null)
+            {
+                GameObject rowGo = UnityEngine.Object.Instantiate(templateRow.gameObject, root, false);
+                rowGo.name = rowName;
+                for (int c = rowGo.transform.childCount - 1; c >= 0; c--)
+                {
+                    Transform child = rowGo.transform.GetChild(c);
+                    child.SetParent(null, false);
+                    UnityEngine.Object.Destroy(child.gameObject);
+                }
+                row = rowGo.transform;
+            }
+
+            if (row.GetSiblingIndex() != anchor.GetSiblingIndex() + 1)
+            {
+                // Moving a row from above the anchor shifts the anchor up by one.
+                int target = anchor.GetSiblingIndex() + 1;
+                if (row.GetSiblingIndex() < target) target--;
+                row.SetSiblingIndex(target);
+            }
+            row.gameObject.SetActive(true);
+            rows.Add(row);
+            anchor = row;
+        }
+
+        return rows;
     }
 
     private static void RefreshShopLayout(GameObject parent, Transform targetContainer)
