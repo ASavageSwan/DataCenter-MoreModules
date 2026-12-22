@@ -11,8 +11,6 @@ namespace DataCenter_MoreModules.Patches;
 [HarmonyPatch(typeof(ComputerShop), nameof(ComputerShop.ButtonShopScreen))]
 public class AddBulkBoxToShop : BulkBoxBase
 {
-    private static float _originalContentHeight = -1f;
-    
     public static void Postfix(ComputerShop __instance)
     {
         GameObject parent = __instance.shopItemParent;
@@ -112,25 +110,79 @@ public class AddBulkBoxToShop : BulkBoxBase
             cardsAddedThisTime++;
         }
 
-        if (cardsAddedThisTime > 0)
+        // Do NOT disable ContentSizeFitters or hard-code the content height here.
+        // Since game v1.1.9 the shop grows dynamically with the number of items; turning the
+        // fitters off froze the content height, so the scrollbar ended before the last items.
+        // Instead, let Unity's layout system recalculate the sizes (now and once more next frame).
+        RefreshShopLayout(parent, targetContainer);
+        MelonCoroutines.Start(RefreshShopLayoutNextFrame(parent, targetContainer));
+    }
+
+    private static System.Collections.IEnumerator RefreshShopLayoutNextFrame(GameObject parent, Transform targetContainer)
+    {
+        yield return null;
+        if (parent == null) yield break;
+        RefreshShopLayout(parent, targetContainer);
+    }
+
+    private static void RefreshShopLayout(GameObject parent, Transform targetContainer)
+    {
+        try
         {
             ScrollRect sr = parent.GetComponentInParent<ScrollRect>();
-            if (sr?.content != null)
+            RectTransform contentRT = sr != null ? sr.content : null;
+
+            // Re-enable fitters possibly disabled by older versions of this patch.
+            EnableFitter(parent.transform);
+            EnableFitter(targetContainer);
+            if (contentRT != null) EnableFitter(contentRT);
+
+            // Rebuild from the innermost container outwards so nested layout groups
+            // (e.g. the "HL Mods" grid) report their new size to their parents.
+            for (Transform t = targetContainer; t != null; t = t.parent)
             {
-                RectTransform contentRT = sr.content;
-                if (_originalContentHeight < 0f) _originalContentHeight = contentRT.sizeDelta.y;
+                var rt = t.GetComponent<RectTransform>();
+                if (rt != null) LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
+                if (contentRT != null && t == contentRT.transform) break;
+                if (contentRT == null && t == parent.transform) break;
+            }
 
-                var csf = contentRT.GetComponent<ContentSizeFitter>();
-                if (csf != null) csf.enabled = false;
-                var parentCsf = parent.GetComponent<ContentSizeFitter>();
-                if (parentCsf != null) parentCsf.enabled = false;
+            if (contentRT == null) return;
 
-                float rowsAdded = Mathf.Ceil((float)cardsAddedThisTime / 4f);
+            // Fallback: if the content is not driven by a ContentSizeFitter, make sure it is at least
+            // tall enough to contain its lowest visible child.
+            var fitter = contentRT.GetComponent<ContentSizeFitter>();
+            if (fitter != null && fitter.enabled && fitter.verticalFit != ContentSizeFitter.FitMode.Unconstrained) return;
+
+            float lowestY = contentRT.rect.yMin;
+            var corners = new Vector3[4];
+            foreach (var child in contentRT.GetComponentsInChildren<RectTransform>(false))
+            {
+                if (child == null || child == contentRT) continue;
+                child.GetWorldCorners(corners);
+                for (int i = 0; i < 4; i++)
+                {
+                    float y = contentRT.InverseTransformPoint(corners[i]).y;
+                    if (y < lowestY) lowestY = y;
+                }
+            }
+            float needed = contentRT.rect.yMax - lowestY;
+            float missing = needed - contentRT.rect.height;
+            if (missing > 0.5f)
+            {
                 Vector2 sd = contentRT.sizeDelta;
-                sd.y += (rowsAdded * 200f); 
+                sd.y += missing;
                 contentRT.sizeDelta = sd;
             }
         }
+        catch (Exception ex) { MelonLogger.Error($"[BulkBox] Shop layout refresh error: {ex}"); }
+    }
+
+    private static void EnableFitter(Transform t)
+    {
+        if (t == null) return;
+        var csf = t.GetComponent<ContentSizeFitter>();
+        if (csf != null && !csf.enabled) csf.enabled = true;
     }
 
     private static Transform FindChildByName(Transform root, string name)
